@@ -19,7 +19,7 @@ A Discord bot that imitates your writing style using your exported messages and 
 
 - Python 3.10+
 - Discord bot token ([Discord Developer Portal](https://discord.com/developers/applications))
-- DeepSeek API key
+- DeepSeek API key (or OpenAI API key as well)
 - Exported Discord messages (your messages only)
 
 ## Quick start
