@@ -34,6 +34,7 @@ from config import (
     TEMPERATURE,
     CONTEXT_TIMEOUT,
     VERSION,
+    PROJECT_NAME,
 )
 from doctor import run_doctor
 from env_loader import get_cooldown_seconds, get_dm_only, get_ignore_probability, get_owner_id, load_env
@@ -489,7 +490,7 @@ async def run_bot(discord_token: str, deepseek_api_key: str, archive_scan):
             pass
 
     try:
-        logger.info(f"Starting Discord Style Bot v{VERSION}")
+        logger.info(f"Starting {PROJECT_NAME} v{VERSION}")
         await client.start(discord_token)
     except (KeyboardInterrupt, asyncio.CancelledError):
         logger.info("Shutdown requested")

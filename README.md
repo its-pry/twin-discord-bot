@@ -1,8 +1,10 @@
-# Discord Style Bot
+# Twin
+
+**Replies in your voice.**
 
 A Discord bot that imitates your writing style using your exported messages and DeepSeek AI.
 
-**Version:** 1.0.0
+**Version:** 1.0.0 · **Repo:** [its-pry/twin-discord-bot](https://github.com/its-pry/twin-discord-bot)
 
 ## Features
 
@@ -23,8 +25,8 @@ A Discord bot that imitates your writing style using your exported messages and 
 ## Quick start
 
 ```bash
-git clone <your-repo-url>
-cd "Discord Bot"
+git clone https://github.com/its-pry/twin-discord-bot.git
+cd twin-discord-bot
 chmod +x start.sh
 ./start.sh
 ```

@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 
 from archive import count_channel_exports, needs_archive_rebuild, validate_archive
-from config import ARCHIVE_MANIFEST_FILE, ENV_FILE, GIF_LIBRARY_FILE, MESSAGES_DIR, VERSION
+from config import ARCHIVE_MANIFEST_FILE, ENV_FILE, GIF_LIBRARY_FILE, MESSAGES_DIR, PROJECT_NAME, VERSION
 from env_loader import get_owner_id, load_env
 from settings import get_settings
 
@@ -57,13 +57,13 @@ def run_status(animated: bool = True) -> None:
 
     if RICH_AVAILABLE and animated:
         console = Console()
-        table = Table(title=f"Discord Style Bot v{VERSION}", show_header=True, header_style="bold cyan")
+        table = Table(title=f"{PROJECT_NAME} v{VERSION}", show_header=True, header_style="bold cyan")
         table.add_column("Setting", style="cyan")
         table.add_column("Value")
         for label, value in rows:
             table.add_row(label, value)
         console.print(table)
     else:
-        print(f"Discord Style Bot v{VERSION}")
+        print(f"{PROJECT_NAME} v{VERSION}")
         for label, value in rows:
             print(f"  {label}: {value}")

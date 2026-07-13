@@ -1,6 +1,9 @@
 from pathlib import Path
 
 VERSION = "1.0.0"
+PROJECT_NAME = "Twin"
+PROJECT_TAGLINE = "Replies in your voice."
+REPO_URL = "https://github.com/its-pry/twin-discord-bot"
 
 BASE_DIR = Path(__file__).resolve().parent
 

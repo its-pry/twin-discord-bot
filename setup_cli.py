@@ -25,7 +25,7 @@ from archive import (
     scan_archive,
     validate_archive,
 )
-from config import ENV_FILE, MESSAGES_DIR, SETTINGS_FILE, UI_STATUS_PAUSE, UI_STEP_PAUSE, UI_TYPE_SPEED
+from config import ENV_FILE, MESSAGES_DIR, PROJECT_NAME, PROJECT_TAGLINE, SETTINGS_FILE, UI_STATUS_PAUSE, UI_STEP_PAUSE, UI_TYPE_SPEED
 from env_loader import load_env
 from settings import ensure_settings_file, get_settings, save_settings
 
@@ -128,13 +128,13 @@ def _print_credentials_help() -> None:
 
 def show_banner(animated: bool = True) -> None:
     if _ui_active(animated):
-        title = Text("Discord Style Bot", style="bold cyan")
-        subtitle = Text("Personal style clone · setup wizard", style="dim")
+        title = Text(PROJECT_NAME, style="bold cyan")
+        subtitle = Text(PROJECT_TAGLINE, style="dim")
         console.print(Panel(Group(title, subtitle), border_style="cyan", padding=(1, 2)))
         pause(0.6, animated)
     else:
-        print("Discord Style Bot")
-        print("Setup wizard and archive scanner")
+        print(PROJECT_NAME)
+        print(PROJECT_TAGLINE)
         if not RICH_AVAILABLE:
             print("Tip: pip install rich for a better console UI")
 
