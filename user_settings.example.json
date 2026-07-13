@@ -4,5 +4,6 @@
   "max_style_examples": 500,
   "cooldown_seconds": 3.0,
   "dm_only": false,
-  "ignore_probability": 0.035
+  "ignore_probability": 0.035,
+  "name_trigger_probability": 0.10
 }

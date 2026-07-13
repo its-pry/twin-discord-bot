@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from archive import validate_archive
-from bot import pick_gif, split_response_sentences
+from bot import content_calls_bot_name, pick_gif, split_response_sentences, typing_delay_for_text
 from settings import DEFAULT_SETTINGS, load_settings, save_settings
 
 
@@ -58,6 +58,35 @@ class PickGifTests(unittest.TestCase):
         }
         gif = pick_gif("goodnight", "sleep well", library)
         self.assertEqual(gif, "https://tenor.com/view/goodnight-gif-1")
+
+
+class TypingDelayTests(unittest.TestCase):
+    def test_short_text_has_minimum_delay(self):
+        with patch("bot.random.uniform", return_value=0.0):
+            self.assertGreaterEqual(typing_delay_for_text("hi"), 2.5)
+
+    def test_longer_text_increases_delay(self):
+        with patch("bot.random.uniform", return_value=0.0):
+            short = typing_delay_for_text("hey")
+            long = typing_delay_for_text("hey " * 50)
+            self.assertGreater(long, short)
+
+
+class NameTriggerTests(unittest.TestCase):
+    class _FakeUser:
+        def __init__(self, name: str, display_name: str | None = None):
+            self.name = name
+            self.display_name = display_name or name
+            self.global_name = display_name
+            self.mention = f"<@{name}>"
+
+    def test_detects_plain_name(self):
+        user = self._FakeUser("Twin")
+        self.assertTrue(content_calls_bot_name("yo Twin whats up", user))
+
+    def test_ignores_partial_match(self):
+        user = self._FakeUser("Twin")
+        self.assertFalse(content_calls_bot_name("twinkle stars", user))
 
 
 class SettingsTests(unittest.TestCase):

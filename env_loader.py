@@ -52,3 +52,9 @@ def get_ignore_probability() -> float:
     from settings import get_settings
 
     return float(get_settings().get("ignore_probability", 0.035))
+
+
+def get_name_trigger_probability() -> float:
+    from settings import get_settings
+
+    return float(get_settings().get("name_trigger_probability", 0.10))

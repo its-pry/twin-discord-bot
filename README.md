@@ -101,8 +101,19 @@ Each message in `messages.json`:
 | `!help` | everyone | Show commands |
 | `!clear` | everyone | Reset your conversation context |
 | `!reload` | owner | Rebuild archive without restart |
+| `!mirror on` / `!mirror off` | owner | Relay DM conversations to your inbox |
+| `!start-conv @user` | owner | Open a DM with someone and send an AI opener |
+| `!say @user text` | owner | Send a specific DM as the bot |
+| `!ignore @user` | owner | Stop auto-replies for someone |
+| `!unignore @user` | owner | Resume auto-replies for someone |
+| `!mode dm-only` / `!mode all` | owner | Toggle server replies |
 
-The bot replies in DMs and when @mentioned in servers (unless `DM_ONLY=1`).
+The bot replies in DMs and when @mentioned in servers. On servers it may also
+reply when someone says its name without a mention (low random chance).
+Use `DM_ONLY=1` or `!mode dm-only` to restrict it to DMs only.
+
+Owner commands work in your DM with the bot or in any channel (no @mention needed).
+Use `@user` or a numeric user ID for target commands.
 
 ## Settings (`user_settings.json`)
 
@@ -115,7 +126,8 @@ Copy from `user_settings.example.json` or let setup create it:
   "max_style_examples": 500,
   "cooldown_seconds": 3.0,
   "dm_only": false,
-  "ignore_probability": 0.035
+  "ignore_probability": 0.035,
+  "name_trigger_probability": 0.10
 }
 ```
 

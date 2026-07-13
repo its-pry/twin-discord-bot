@@ -11,6 +11,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "cooldown_seconds": 3.0,
     "dm_only": False,
     "ignore_probability": 0.035,
+    "name_trigger_probability": 0.10,
 }
 
 _settings_cache: Optional[Dict[str, Any]] = None

@@ -29,6 +29,9 @@ from config import (
     MAX_TOKENS,
     MESSAGES_DIR,
     MIN_DELAY,
+    MIN_TYPING_DURATION,
+    SAY_READ_DELAY_MAX,
+    SAY_READ_DELAY_MIN,
     SENTENCE_MESSAGE_DELAY_MAX,
     SENTENCE_MESSAGE_DELAY_MIN,
     TEMPERATURE,
@@ -37,9 +40,16 @@ from config import (
     PROJECT_NAME,
 )
 from doctor import run_doctor
-from env_loader import get_cooldown_seconds, get_dm_only, get_ignore_probability, get_owner_id, load_env
+from env_loader import (
+    get_cooldown_seconds,
+    get_dm_only,
+    get_ignore_probability,
+    get_name_trigger_probability,
+    get_owner_id,
+    load_env,
+)
 from logging_setup import setup_logging
-from settings import ensure_settings_file, reload_settings
+from settings import ensure_settings_file, reload_settings, save_settings
 from setup_cli import ensure_ready, ensure_messages_folder, run_archive_scan, run_setup, show_banner
 from status_cli import run_status
 
@@ -72,6 +82,7 @@ class UserContext:
 user_contexts: Dict[int, UserContext] = {}
 last_save_time = time.monotonic()
 last_reply_at: Dict[int, float] = {}
+ignored_user_ids: set[int] = set()
 
 
 def save_contexts():
@@ -121,6 +132,100 @@ def is_on_cooldown(user_id: int) -> bool:
 
 def mark_replied(user_id: int) -> None:
     last_reply_at[user_id] = time.monotonic()
+
+
+def is_owner(author_id: int, owner_id: int) -> bool:
+    return owner_id != 0 and author_id == owner_id
+
+
+def bot_display_names(client_user: discord.ClientUser) -> List[str]:
+    names: List[str] = []
+    if client_user.name:
+        names.append(client_user.name)
+    display = getattr(client_user, "display_name", None) or getattr(client_user, "global_name", None)
+    if display:
+        names.append(display)
+    return [name.lower() for name in names if name]
+
+
+def content_calls_bot_name(content: str, client_user: discord.ClientUser) -> bool:
+    lower = content.lower()
+    for name in bot_display_names(client_user):
+        if re.search(rf"\b{re.escape(name)}\b", lower):
+            return True
+    return False
+
+
+def strip_bot_mention(content: str, client_user: discord.ClientUser) -> str:
+    cleaned = content.replace(client_user.mention, "").strip()
+    for name in bot_display_names(client_user):
+        cleaned = re.sub(rf"(?i)\b{re.escape(name)}\b", "", cleaned).strip()
+    return cleaned
+
+
+def log_exchange(author_label: str, incoming: str, outgoing_parts: List[str], gif_url: Optional[str] = None) -> None:
+    logger.info(f"IN  | {author_label}: {incoming}")
+    for part in outgoing_parts:
+        logger.info(f"OUT | Twin -> {author_label}: {part}")
+    if gif_url:
+        logger.info(f"OUT | Twin -> {author_label}: [gif] {gif_url}")
+
+
+async def mirror_dm_to_owner(
+    client: discord.Client,
+    owner_id: int,
+    mirror_enabled: bool,
+    author: discord.User,
+    incoming: str,
+    outgoing_parts: List[str],
+    gif_url: Optional[str] = None,
+) -> None:
+    if not mirror_enabled or not owner_id:
+        return
+    if author.id == owner_id:
+        return
+
+    try:
+        owner = await client.fetch_user(owner_id)
+        owner_dm = await owner.create_dm()
+    except Exception as exc:
+        logger.error(f"Mirror fetch error: {exc}")
+        return
+
+    lines = [f"**{author.display_name}** -> Twin: {incoming}"]
+    for part in outgoing_parts:
+        lines.append(f"Twin -> **{author.display_name}**: {part}")
+    if gif_url:
+        lines.append(f"Twin -> **{author.display_name}**: {gif_url}")
+
+    try:
+        await owner_dm.send("\n".join(lines))
+    except Exception as exc:
+        logger.error(f"Mirror send error: {exc}")
+
+
+async def resolve_target_user(
+    client: discord.Client,
+    message: discord.Message,
+    args: List[str],
+) -> Optional[discord.User]:
+    if message.mentions:
+        return message.mentions[0]
+    if args and args[0].isdigit():
+        try:
+            return await client.fetch_user(int(args[0]))
+        except (discord.NotFound, discord.HTTPException):
+            return None
+    return None
+
+
+def extract_say_text(content: str, target: discord.User) -> str:
+    text = content
+    text = text.replace(f"{COMMAND_PREFIX}say", "", 1).strip()
+    text = text.replace(target.mention, "", 1).strip()
+    if str(target.id) in text.split():
+        text = text.replace(str(target.id), "", 1).strip()
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -278,27 +383,105 @@ async def generate_response(
         return ["Got it."], None
 
 
+def typing_delay_for_text(text: str) -> float:
+    return max(
+        MIN_DELAY,
+        MIN_TYPING_DURATION,
+        len(text) * BASE_DELAY_PER_CHAR + random.uniform(0.3, 1.0),
+    )
+
+
+async def simulate_typing(
+    channel,
+    text: str,
+    *,
+    read_delay: bool = False,
+) -> None:
+    """Show typing indicator for a human-like duration based on message length."""
+    if read_delay:
+        await asyncio.sleep(random.uniform(SAY_READ_DELAY_MIN, SAY_READ_DELAY_MAX))
+
+    delay = typing_delay_for_text(text)
+    logger.info(f"Typing {delay:.1f}s before sending ({len(text)} chars)")
+    remaining = delay
+    while remaining > 0:
+        chunk = min(remaining, 9.0)
+        async with channel.typing():
+            await asyncio.sleep(chunk)
+        remaining -= chunk
+
+
 async def send_sentence_replies(channel, sentences: List[str]) -> None:
     for index, sentence in enumerate(sentences):
         if index > 0:
             await asyncio.sleep(random.uniform(SENTENCE_MESSAGE_DELAY_MIN, SENTENCE_MESSAGE_DELAY_MAX))
-            async with channel.typing():
-                await asyncio.sleep(random.uniform(0.3, 0.9))
 
         payload = sentence if len(sentence) <= 1950 else sentence[:1950] + "..."
+        await simulate_typing(channel, payload)
         await channel.send(payload)
+
+
+async def generate_conversation_opener(
+    client: OpenAI,
+    style_examples: List[str],
+    gif_library: Dict,
+) -> tuple[List[str], Optional[str]]:
+    system_prompt = (
+        "You are an AI that perfectly copies the user's writing style. "
+        "Write a short casual opening DM to start a conversation with a friend. "
+        f"Use 1 to {MAX_RESPONSE_SENTENCES} sentences total. "
+        "Sound natural, not like a bot introducing itself."
+    )
+    messages = [{"role": "system", "content": system_prompt}]
+
+    if style_examples:
+        examples = random.sample(style_examples, min(5, len(style_examples)))
+        examples_text = "\n".join(f"- {line}" for line in examples)
+        messages.append({
+            "role": "system",
+            "content": f"User's real message examples:\n{examples_text}\n\nMatch this style.",
+        })
+
+    messages.append({
+        "role": "user",
+        "content": "Send a casual opening DM to a friend you have not talked to in a bit.",
+    })
+
+    try:
+        raw_answer = await _call_deepseek(client, messages)
+        sentences = split_response_sentences(raw_answer)
+        full_answer = "\n".join(sentences)
+        gif_url = pick_gif("hey", full_answer, gif_library)
+        return sentences, gif_url
+    except Exception as exc:
+        logger.error(f"Opener API error: {exc}")
+        return ["hey whats up"], None
 
 
 # ---------------------------------------------------------------------------
 # Bot commands
 # ---------------------------------------------------------------------------
 
-def _command_help() -> str:
-    return (
-        f"{COMMAND_PREFIX}help - show this message\n"
-        f"{COMMAND_PREFIX}clear - reset your conversation context\n"
-        f"{COMMAND_PREFIX}reload - rebuild style archive (owner only)"
-    )
+def _command_help(is_owner_user: bool) -> str:
+    lines = [
+        f"{COMMAND_PREFIX}help - show this message",
+        f"{COMMAND_PREFIX}clear - reset your conversation context",
+    ]
+    if is_owner_user:
+        lines.extend([
+            "",
+            "Owner commands:",
+            f"{COMMAND_PREFIX}reload - rebuild style archive",
+            f"{COMMAND_PREFIX}mirror on|off - relay DM chats to your inbox",
+            f"{COMMAND_PREFIX}start-conv @user - DM someone first (AI opener)",
+            f"{COMMAND_PREFIX}say @user text - send a specific message",
+            f"{COMMAND_PREFIX}ignore @user - stop auto-replies for someone",
+            f"{COMMAND_PREFIX}unignore @user - allow auto-replies again",
+            f"{COMMAND_PREFIX}mode dm-only|all - toggle server replies",
+        ])
+    else:
+        lines.append(f"{COMMAND_PREFIX}reload - rebuild style archive (owner only)")
+    return "\n".join(lines)
 
 
 def _parse_command(content: str) -> Optional[Tuple[str, List[str]]]:
@@ -315,15 +498,18 @@ async def _handle_command(
     content: str,
     owner_id: int,
     archive_state: Dict,
+    client: discord.Client,
+    deepseek_client: OpenAI,
 ) -> bool:
     parsed = _parse_command(content)
     if not parsed:
         return False
 
-    command, _args = parsed
+    command, args = parsed
+    owner_user = is_owner(message.author.id, owner_id)
 
     if command == "help":
-        await message.channel.send(_command_help())
+        await message.channel.send(_command_help(owner_user))
         return True
 
     if command == "clear":
@@ -331,11 +517,12 @@ async def _handle_command(
         await message.channel.send("Context cleared.")
         return True
 
-    if command == "reload":
-        if owner_id and message.author.id != owner_id:
+    if command in {"reload", "mirror", "start-conv", "say", "ignore", "unignore", "mode"}:
+        if not owner_user:
             await message.channel.send("Owner only.")
             return True
 
+    if command == "reload":
         scan = build_archive(MESSAGES_DIR, force=True)
         archive_state["style_examples"] = scan.style_examples
         archive_state["gif_library"] = scan.gif_library
@@ -345,12 +532,207 @@ async def _handle_command(
         logger.info("Archive reloaded via command")
         return True
 
+    if command == "mirror":
+        if not args or args[0].lower() not in {"on", "off"}:
+            await message.channel.send(f"Usage: {COMMAND_PREFIX}mirror on|off")
+            return True
+        enabled = args[0].lower() == "on"
+        archive_state["mirror_enabled"] = enabled
+        await message.channel.send(f"Mirror {'enabled' if enabled else 'disabled'}.")
+        logger.info(f"Mirror {'enabled' if enabled else 'disabled'}")
+        return True
+
+    if command == "mode":
+        if not args or args[0].lower() not in {"dm-only", "all"}:
+            await message.channel.send(f"Usage: {COMMAND_PREFIX}mode dm-only|all")
+            return True
+        dm_only = args[0].lower() == "dm-only"
+        archive_state["dm_only"] = dm_only
+        from settings import get_settings
+
+        settings = get_settings()
+        settings["dm_only"] = dm_only
+        save_settings(settings)
+        reload_settings()
+        await message.channel.send(f"Mode set to {'DM only' if dm_only else 'DM + server mentions'}.")
+        logger.info(f"Mode set to dm_only={dm_only}")
+        return True
+
+    if command in {"ignore", "unignore"}:
+        target = await resolve_target_user(client, message, args)
+        if not target:
+            await message.channel.send(f"Usage: {COMMAND_PREFIX}{command} @user or user_id")
+            return True
+        if command == "ignore":
+            ignored_user_ids.add(target.id)
+            await message.channel.send(f"Ignoring {target.display_name}.")
+            logger.info(f"Ignoring user {target.id}")
+        else:
+            ignored_user_ids.discard(target.id)
+            await message.channel.send(f"No longer ignoring {target.display_name}.")
+            logger.info(f"Unignored user {target.id}")
+        return True
+
+    if command == "say":
+        target = await resolve_target_user(client, message, args)
+        if not target:
+            await message.channel.send(f"Usage: {COMMAND_PREFIX}say @user message")
+            return True
+        text = extract_say_text(message.content.strip(), target)
+        if not text:
+            await message.channel.send("Message text is required.")
+            return True
+        try:
+            dm_channel = await target.create_dm()
+            payload = text[:1950]
+            await simulate_typing(dm_channel, payload, read_delay=True)
+            await dm_channel.send(payload)
+            await message.channel.send(f"Sent to {target.display_name}.")
+            log_exchange(target.display_name, f"[owner say] {text}", [text])
+            await mirror_dm_to_owner(
+                client,
+                owner_id,
+                archive_state["mirror_enabled"],
+                target,
+                f"[owner say] {text}",
+                [text],
+            )
+        except Exception as exc:
+            await message.channel.send(f"Could not DM {target.display_name}: {exc}")
+            logger.error(f"say command error: {exc}")
+        return True
+
+    if command == "start-conv":
+        target = await resolve_target_user(client, message, args)
+        if not target:
+            await message.channel.send(f"Usage: {COMMAND_PREFIX}start-conv @user or user_id")
+            return True
+        if target.id == client.user.id:
+            await message.channel.send("Cannot DM myself.")
+            return True
+
+        try:
+            dm_channel = await target.create_dm()
+            async with dm_channel.typing():
+                sentences, gif_url = await generate_conversation_opener(
+                    deepseek_client,
+                    archive_state["style_examples"],
+                    archive_state["gif_library"],
+                )
+
+            await asyncio.sleep(random.uniform(MIN_DELAY, MIN_DELAY + 1.2))
+            await send_sentence_replies(dm_channel, sentences)
+            if gif_url:
+                await asyncio.sleep(random.uniform(0.4, 1.0))
+                await dm_channel.send(gif_url)
+
+            opener = "\n".join(sentences)
+            await message.channel.send(f"Started conversation with {target.display_name}.")
+            log_exchange(target.display_name, "[start-conv]", sentences, gif_url)
+            await mirror_dm_to_owner(
+                client,
+                owner_id,
+                archive_state["mirror_enabled"],
+                target,
+                "[start-conv]",
+                sentences,
+                gif_url,
+            )
+            get_user_context(target.id).add_message("assistant", opener if not gif_url else f"{opener}\n[gif] {gif_url}")
+            mark_replied(target.id)
+        except Exception as exc:
+            await message.channel.send(f"Could not start conversation with {target.display_name}: {exc}")
+            logger.error(f"start-conv error: {exc}")
+        return True
+
     return False
 
 
 # ---------------------------------------------------------------------------
 # Discord bot
 # ---------------------------------------------------------------------------
+
+async def _process_chat_reply(
+    message: discord.Message,
+    content: str,
+    client: discord.Client,
+    deepseek_client: OpenAI,
+    archive_state: Dict,
+    owner_id: int,
+) -> None:
+    global last_save_time
+
+    if message.author.id in ignored_user_ids:
+        logger.info(f"Ignored user {message.author} sent a message")
+        return
+
+    if is_on_cooldown(message.author.id):
+        logger.info(f"Cooldown active for {message.author}")
+        return
+
+    if random.random() < get_ignore_probability():
+        logger.info(f"Random ignore for {message.author}")
+        return
+
+    author_label = str(message.author)
+
+    async with message.channel.typing():
+        sentences, gif_url = await generate_response(
+            deepseek_client,
+            content,
+            message.author.id,
+            archive_state["style_examples"],
+            archive_state["gif_library"],
+        )
+
+    user_words = len(content.split())
+    gif_only = (
+        gif_url
+        and user_words <= GIF_ONLY_MAX_USER_WORDS
+        and random.random() > GIF_AFTER_TEXT_PROBABILITY
+    )
+
+    reply_preview = " ".join(sentences) if sentences else content
+    await simulate_typing(message.channel, reply_preview)
+
+    try:
+        if gif_only:
+            await message.channel.send(gif_url)
+            log_exchange(author_label, content, [], gif_url)
+            await mirror_dm_to_owner(
+                client,
+                owner_id,
+                archive_state["mirror_enabled"],
+                message.author,
+                content,
+                [],
+                gif_url,
+            )
+        else:
+            await send_sentence_replies(message.channel, sentences)
+            log_exchange(author_label, content, sentences, gif_url)
+            await mirror_dm_to_owner(
+                client,
+                owner_id,
+                archive_state["mirror_enabled"],
+                message.author,
+                content,
+                sentences,
+                gif_url,
+            )
+
+            if gif_url:
+                await asyncio.sleep(random.uniform(0.4, 1.2))
+                await message.channel.send(gif_url)
+                logger.info(f"OUT | Twin -> {author_label}: [gif] {gif_url}")
+
+        mark_replied(message.author.id)
+    except Exception as exc:
+        logger.error(f"Send error: {exc}")
+
+    if time.monotonic() - last_save_time > 40:
+        save_contexts()
+
 
 def build_discord_client(
     deepseek_client: OpenAI,
@@ -361,88 +743,79 @@ def build_discord_client(
     intents = discord.Intents.default()
     intents.message_content = True
     client = discord.Client(intents=intents)
-    archive_state = {"style_examples": style_examples, "gif_library": gif_library}
-    dm_only = get_dm_only()
+    archive_state = {
+        "style_examples": style_examples,
+        "gif_library": gif_library,
+        "mirror_enabled": False,
+        "dm_only": get_dm_only(),
+    }
 
     @client.event
     async def on_ready():
         logger.info(f"Bot started as {client.user}")
         if owner_id:
             logger.info(f"Owner ID: {owner_id}")
-        if dm_only:
+        if archive_state["dm_only"]:
             logger.info("DM-only mode enabled")
 
     @client.event
     async def on_message(message: discord.Message):
-        global last_save_time
-
         if message.author == client.user:
+            return
+
+        raw_content = message.content.strip()
+        if not raw_content:
             return
 
         is_dm = isinstance(message.channel, discord.DMChannel)
         mentioned = client.user.mentioned_in(message)
-
-        if dm_only and not is_dm:
-            return
-
-        if not (is_dm or mentioned):
-            return
-
-        content = message.content.strip()
-        if client.user.mention in content:
-            content = content.replace(client.user.mention, "").strip()
-        if not content:
-            return
-
-        if await _handle_command(message, content, owner_id, archive_state):
-            return
-
-        if is_on_cooldown(message.author.id):
-            logger.info(f"Cooldown active for {message.author}")
-            return
-
-        if random.random() < get_ignore_probability():
-            return
-
-        logger.info(f"Message from {message.author}: {content[:70]}...")
-
-        async with message.channel.typing():
-            sentences, gif_url = await generate_response(
-                deepseek_client,
-                content,
-                message.author.id,
-                archive_state["style_examples"],
-                archive_state["gif_library"],
-            )
-
-        user_words = len(content.split())
-        gif_only = (
-            gif_url
-            and user_words <= GIF_ONLY_MAX_USER_WORDS
-            and random.random() > GIF_AFTER_TEXT_PROBABILITY
+        owner_user = is_owner(message.author.id, owner_id)
+        owner_command = owner_user and raw_content.startswith(COMMAND_PREFIX)
+        name_called = (
+            not is_dm
+            and not mentioned
+            and content_calls_bot_name(raw_content, client.user)
+            and random.random() < get_name_trigger_probability()
         )
 
-        await asyncio.sleep(max(MIN_DELAY, len(content) * BASE_DELAY_PER_CHAR + random.uniform(-0.3, 0.7)))
+        if archive_state["dm_only"] and not is_dm and not owner_command:
+            return
 
-        try:
-            if gif_only:
-                await message.channel.send(gif_url)
-                logger.info(f"Sent GIF-only reply: {gif_url[:70]}...")
-            else:
-                await send_sentence_replies(message.channel, sentences)
-                logger.info(f"Sent {len(sentences)} message(s)")
+        if not (is_dm or mentioned or name_called or owner_command):
+            return
 
-                if gif_url:
-                    await asyncio.sleep(random.uniform(0.4, 1.2))
-                    await message.channel.send(gif_url)
-                    logger.info(f"Sent follow-up GIF: {gif_url[:70]}...")
+        content = strip_bot_mention(raw_content, client.user) if not owner_command else raw_content
+        if not content and not owner_command:
+            return
 
-            mark_replied(message.author.id)
-        except Exception as exc:
-            logger.error(f"Send error: {exc}")
+        if await _handle_command(
+            message,
+            content,
+            owner_id,
+            archive_state,
+            client,
+            deepseek_client,
+        ):
+            return
 
-        if time.monotonic() - last_save_time > 40:
-            save_contexts()
+        if owner_command:
+            return
+
+        if not strip_bot_mention(raw_content, client.user) and not is_dm:
+            return
+
+        chat_content = strip_bot_mention(raw_content, client.user)
+        if not chat_content:
+            return
+
+        await _process_chat_reply(
+            message,
+            chat_content,
+            client,
+            deepseek_client,
+            archive_state,
+            owner_id,
+        )
 
     return client
 

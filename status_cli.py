@@ -40,6 +40,7 @@ def run_status(animated: bool = True) -> None:
         ("Rebuild needed", "yes" if needs_archive_rebuild(MESSAGES_DIR) else "no"),
         ("Cooldown (sec)", str(settings.get("cooldown_seconds", 3))),
         ("DM only", "yes" if settings.get("dm_only") else "no"),
+        ("Name trigger chance", f"{float(settings.get('name_trigger_probability', 0.10)) * 100:.0f}%"),
         ("GIF pool size", str(settings.get("gif_library_size", 80))),
     ]
 
