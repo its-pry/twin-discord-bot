@@ -25,9 +25,12 @@ from config import (
     GIF_ONLY_MAX_USER_WORDS,
     IGNORE_PROBABILITY,
     MAX_CONTEXT_LENGTH,
+    MAX_RESPONSE_SENTENCES,
     MAX_TOKENS,
     MESSAGES_DIR,
     MIN_DELAY,
+    SENTENCE_MESSAGE_DELAY_MAX,
+    SENTENCE_MESSAGE_DELAY_MIN,
     TEMPERATURE,
     CONTEXT_TIMEOUT,
 )
@@ -162,6 +165,24 @@ def pick_gif(user_message: str, ai_response: str, library: Dict) -> Optional[str
 
 
 # ---------------------------------------------------------------------------
+# Response formatting
+# ---------------------------------------------------------------------------
+
+def split_response_sentences(text: str) -> List[str]:
+    text = text.strip()
+    if not text:
+        return ["Got it."]
+
+    lines = [re.sub(r"^\d+\)\s*", "", line.strip()) for line in text.splitlines()]
+    lines = [line for line in lines if line]
+
+    if len(lines) > 1:
+        return lines[:MAX_RESPONSE_SENTENCES]
+
+    return [text]
+
+
+# ---------------------------------------------------------------------------
 # AI response generation
 # ---------------------------------------------------------------------------
 
@@ -198,7 +219,7 @@ async def generate_response(
     user_id: int,
     style_examples: List[str],
     gif_library: Dict,
-) -> tuple[str, Optional[str]]:
+) -> tuple[List[str], Optional[str]]:
     ctx = get_user_context(user_id)
 
     if ctx.is_old():
@@ -210,7 +231,12 @@ async def generate_response(
         "You are an AI that perfectly copies the user's writing style. "
         "Study the provided examples of the user's own messages carefully. "
         "Match tone, vocabulary, emoji usage, punctuation, slang, and personality. "
-        "Respond naturally as if you are the user himself."
+        "Respond naturally as if you are the user himself. "
+        f"Reply with 1 to {MAX_RESPONSE_SENTENCES} sentences total, never more. "
+        "Use exactly one sentence for short casual replies "
+        "(example: 'Hey! I'm pretty fine wbu?' stays on one line). "
+        "If you need 2 or 3 sentences, put each sentence on its own line with no numbering. "
+        "Do not use bullet points or paragraph blocks."
     )
 
     messages = [{"role": "system", "content": system_prompt}]
@@ -238,13 +264,29 @@ async def generate_response(
     messages.extend(ctx.get_context())
 
     try:
-        answer = await _call_deepseek(client, messages)
-        gif_url = pick_gif(user_message, answer, gif_library)
-        ctx.add_message("assistant", answer if not gif_url else f"{answer}\n[gif] {gif_url}")
-        return answer, gif_url
+        raw_answer = await _call_deepseek(client, messages)
+        sentences = split_response_sentences(raw_answer)
+        full_answer = "\n".join(sentences)
+        gif_url = pick_gif(user_message, full_answer, gif_library)
+        ctx.add_message(
+            "assistant",
+            full_answer if not gif_url else f"{full_answer}\n[gif] {gif_url}",
+        )
+        return sentences, gif_url
     except Exception as exc:
         logger.error(f"API error: {exc}")
-        return "Got it.", None
+        return ["Got it."], None
+
+
+async def send_sentence_replies(channel, sentences: List[str]) -> None:
+    for index, sentence in enumerate(sentences):
+        if index > 0:
+            await asyncio.sleep(random.uniform(SENTENCE_MESSAGE_DELAY_MIN, SENTENCE_MESSAGE_DELAY_MAX))
+            async with channel.typing():
+                await asyncio.sleep(random.uniform(0.3, 0.9))
+
+        payload = sentence if len(sentence) <= 1950 else sentence[:1950] + "..."
+        await channel.send(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +407,7 @@ def build_discord_client(
         logger.info(f"Message from {message.author}: {content[:70]}...")
 
         async with message.channel.typing():
-            answer, gif_url = await generate_response(
+            sentences, gif_url = await generate_response(
                 deepseek_client,
                 content,
                 message.author.id,
@@ -387,9 +429,8 @@ def build_discord_client(
                 await message.channel.send(gif_url)
                 logger.info(f"Sent GIF-only reply: {gif_url[:70]}...")
             else:
-                if len(answer) > 1950:
-                    answer = answer[:1950] + "..."
-                await message.channel.send(answer)
+                await send_sentence_replies(message.channel, sentences)
+                logger.info(f"Sent {len(sentences)} message(s)")
 
                 if gif_url:
                     await asyncio.sleep(random.uniform(0.4, 1.2))
