@@ -4,7 +4,7 @@
 
 A Discord bot that imitates your writing style using your exported messages and DeepSeek AI.
 
-**Version:** 1.0.0 · **Repo:** [its-pry/twin-discord-bot](https://github.com/its-pry/twin-discord-bot)
+**Version:** 1.1.0 · **Repo:** [its-pry/twin-discord-bot](https://github.com/its-pry/twin-discord-bot)
 
 ## Features
 
