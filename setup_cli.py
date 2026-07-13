@@ -1,0 +1,404 @@
+import getpass
+import os
+import sys
+import time
+from pathlib import Path
+
+try:
+    from rich.console import Console, Group
+    from rich.panel import Panel
+    from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+    from rich.rule import Rule
+    from rich.table import Table
+    from rich.text import Text
+
+    RICH_AVAILABLE = True
+except ImportError:
+    RICH_AVAILABLE = False
+
+from archive import (
+    ArchiveScanResult,
+    build_archive,
+    count_channel_exports,
+    needs_archive_rebuild,
+    save_archive_outputs,
+    scan_archive,
+)
+from config import ENV_FILE, MESSAGES_DIR, UI_STATUS_PAUSE, UI_STEP_PAUSE, UI_TYPE_SPEED
+
+console = Console() if RICH_AVAILABLE else None
+
+
+# ---------------------------------------------------------------------------
+# Console UI helpers
+# ---------------------------------------------------------------------------
+
+def _print(message: str = "") -> None:
+    if RICH_AVAILABLE:
+        console.print(message)
+    else:
+        plain = message.replace("[bold]", "").replace("[/]", "")
+        for token in (
+            "[green]", "[yellow]", "[red]", "[cyan]", "[dim]",
+            "[bold cyan]", "[bold green]", "[bold magenta]",
+        ):
+            plain = plain.replace(token, "")
+        print(plain)
+
+
+def _ui_active(animated: bool) -> bool:
+    return animated and RICH_AVAILABLE
+
+
+def pause(seconds: float = UI_STEP_PAUSE, animated: bool = True) -> None:
+    if animated:
+        time.sleep(seconds)
+
+
+def typewriter(message: str, speed: float = UI_TYPE_SPEED, animated: bool = True) -> None:
+    if not _ui_active(animated):
+        _print(message)
+        return
+
+    plain = Text.from_markup(message).plain
+    line = Text()
+    for char in plain:
+        line.append(char, style="dim")
+        console.print(line, end="\r")
+        time.sleep(speed)
+    console.print(Text.from_markup(message))
+
+
+def show_step(step: int, total: int, title: str, detail: str, animated: bool = True) -> None:
+    if _ui_active(animated):
+        console.print()
+        console.print(Rule(f"Step {step}/{total} · {title}", style="cyan"))
+        pause(0.5, animated)
+        typewriter(f"[dim]{detail}[/]", animated=animated)
+        pause(0.5, animated)
+    else:
+        _print(f"\nStep {step}/{total} · {title}")
+        _print(detail)
+
+
+def step_success(message: str, animated: bool = True) -> None:
+    if _ui_active(animated):
+        with console.status(f"[green]{message}[/]", spinner="dots"):
+            time.sleep(UI_STATUS_PAUSE)
+        _print(f"[green]Done[/] {message}")
+    else:
+        _print(f"Done: {message}")
+    pause(UI_STEP_PAUSE * 0.6, animated)
+
+
+def _stdin_interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _confirm(message: str, default: bool = True) -> bool:
+    suffix = "Y/n" if default else "y/N"
+    sys.stdout.write(f"{message} [{suffix}] ")
+    sys.stdout.flush()
+    answer = sys.stdin.readline().strip().lower()
+    if not answer:
+        return default
+    return answer in {"y", "yes"}
+
+
+def _prompt(message: str, password: bool = False) -> str:
+    if password:
+        return getpass.getpass(f"{message}: ").strip()
+    sys.stdout.write(f"{message}: ")
+    sys.stdout.flush()
+    return sys.stdin.readline().strip()
+
+
+def _print_credentials_help() -> None:
+    _print("[red]Missing DISCORD_TOKEN or DEEPSEEK_API_KEY.[/]")
+    _print("Interactive input is not available in this terminal.")
+    _print(f"Create {ENV_FILE} manually:")
+    _print("  DISCORD_TOKEN=your_discord_bot_token")
+    _print("  DEEPSEEK_API_KEY=your_deepseek_api_key")
+    _print(f"Or copy {ENV_FILE.parent / '.env.example'} and fill in your keys.")
+    _print("Then run: python bot.py setup")
+
+
+def show_banner(animated: bool = True) -> None:
+    if _ui_active(animated):
+        title = Text("Discord Style Bot", style="bold cyan")
+        subtitle = Text("Personal style clone · setup wizard", style="dim")
+        console.print(Panel(Group(title, subtitle), border_style="cyan", padding=(1, 2)))
+        pause(0.6, animated)
+    else:
+        print("Discord Style Bot")
+        print("Setup wizard and archive scanner")
+        if not RICH_AVAILABLE:
+            print("Tip: pip install rich for a better console UI")
+
+
+# ---------------------------------------------------------------------------
+# Setup steps
+# ---------------------------------------------------------------------------
+
+def load_env_file() -> None:
+    if not ENV_FILE.exists():
+        return
+
+    for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def save_env_file(discord_token: str, deepseek_api_key: str) -> None:
+    content = (
+        "# Generated by setup wizard\n"
+        f"DISCORD_TOKEN={discord_token}\n"
+        f"DEEPSEEK_API_KEY={deepseek_api_key}\n"
+    )
+    ENV_FILE.write_text(content, encoding="utf-8")
+    os.environ["DISCORD_TOKEN"] = discord_token
+    os.environ["DEEPSEEK_API_KEY"] = deepseek_api_key
+
+
+def ensure_credentials(interactive: bool = True, animated: bool = True) -> tuple[str, str]:
+    load_env_file()
+
+    discord_token = os.environ.get("DISCORD_TOKEN", "").strip()
+    deepseek_api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+
+    if discord_token and deepseek_api_key:
+        step_success("API credentials loaded", animated=animated)
+        return discord_token, deepseek_api_key
+
+    if not interactive or not _stdin_interactive():
+        _print_credentials_help()
+        sys.exit(1)
+
+    _print("[yellow]API credentials are required before the bot can start.[/]")
+    _print("Paste each value and press Enter. Input is hidden for tokens.")
+    discord_token = _prompt("Discord bot token", password=True)
+    deepseek_api_key = _prompt("DeepSeek API key", password=True)
+
+    if not discord_token or not deepseek_api_key:
+        _print("[red]Both credentials are required.[/]")
+        sys.exit(1)
+
+    if _confirm(f"Save credentials to {ENV_FILE.name}?", default=True):
+        save_env_file(discord_token, deepseek_api_key)
+        step_success(f"Credentials saved to {ENV_FILE.name}", animated=animated)
+    else:
+        step_success("Credentials accepted for this session", animated=animated)
+
+    return discord_token, deepseek_api_key
+
+
+def ensure_messages_folder(interactive: bool = True, animated: bool = True) -> Path:
+    if MESSAGES_DIR.is_dir():
+        channel_count = count_channel_exports(MESSAGES_DIR)
+        step_success(f"Messages folder found ({channel_count} channels)", animated=animated)
+        return MESSAGES_DIR
+
+    _print(f"[yellow]Messages folder not found:[/] {MESSAGES_DIR}")
+    _print(
+        "Export your Discord messages into this structure:\n"
+        "  Messages/\n"
+        "    index.json\n"
+        "    c<channel_id>/messages.json\n"
+        "    c<channel_id>/channel.json"
+    )
+
+    if not interactive:
+        sys.exit(1)
+
+    if not _stdin_interactive():
+        _print("[red]Cannot prompt for folder creation in this terminal.[/]")
+        _print(f"Create the folder manually: {MESSAGES_DIR}")
+        sys.exit(1)
+
+    if _confirm("Create an empty Messages folder now?", default=True):
+        MESSAGES_DIR.mkdir(parents=True, exist_ok=True)
+        step_success(f"Created {MESSAGES_DIR.name} folder", animated=animated)
+        return MESSAGES_DIR
+
+    if _confirm("Continue setup without message archive?", default=False):
+        MESSAGES_DIR.mkdir(parents=True, exist_ok=True)
+        step_success("Continuing with an empty Messages folder", animated=animated)
+        return MESSAGES_DIR
+
+    sys.exit(1)
+
+
+def show_scan_summary(scan: ArchiveScanResult, rebuilt: bool, animated: bool = True) -> None:
+    rows = (
+        ("Channels scanned", str(scan.channels)),
+        ("Total messages", str(scan.total_messages)),
+        ("Text messages", str(scan.text_messages)),
+        ("GIF messages", str(scan.gif_messages)),
+        ("Unique GIFs", str(scan.unique_gifs)),
+        ("GIFs in library", str(len(scan.gif_library.get("gifs", [])))),
+        ("Style examples", str(len(scan.style_examples))),
+        ("GIF send rate", f"{scan.gif_library.get('stats', {}).get('send_rate', 0) * 100:.1f}%"),
+    )
+
+    pause(0.4, animated)
+
+    if RICH_AVAILABLE:
+        table = Table(title="Archive Summary", show_header=True, header_style="bold magenta")
+        table.add_column("Metric", style="cyan")
+        table.add_column("Value", justify="right")
+        for label, value in rows:
+            table.add_row(label, value)
+        console.print(table)
+    else:
+        print("Archive Summary")
+        for label, value in rows:
+            print(f"  {label}: {value}")
+
+    if rebuilt:
+        _print("[green]gif_library.json and archive_manifest.json were generated.[/]")
+    else:
+        _print("[dim]Existing archive outputs are still up to date.[/]")
+
+    pause(UI_STEP_PAUSE * 0.5, animated)
+
+
+def _scan_with_progress(animated: bool) -> ArchiveScanResult:
+    channel_total = count_channel_exports(MESSAGES_DIR)
+
+    if RICH_AVAILABLE and animated and channel_total > 0:
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(bar_width=32),
+            TextColumn("{task.completed}/{task.total}"),
+            TimeElapsedColumn(),
+            console=console,
+            transient=True,
+        ) as progress:
+            task = progress.add_task("Scanning Messages archive...", total=max(channel_total, 1))
+
+            def on_channel(_name: str, current: int, total: int) -> None:
+                progress.update(task, completed=current, total=max(total, 1))
+
+            scan = scan_archive(MESSAGES_DIR, on_channel=on_channel)
+            save_archive_outputs(scan, MESSAGES_DIR)
+            return scan
+
+    scan = scan_archive(MESSAGES_DIR)
+    save_archive_outputs(scan, MESSAGES_DIR)
+    return scan
+
+
+def run_archive_scan(force: bool = False, quiet: bool = False, animated: bool = True) -> ArchiveScanResult:
+    if not any(MESSAGES_DIR.glob("c*/messages.json")):
+        if not quiet:
+            _print("[yellow]No channel exports found yet. Skipping archive build.[/]")
+        return ArchiveScanResult(0, 0, 0, 0, 0, [], {"gifs": [], "stats": {}})
+
+    rebuilt = force or needs_archive_rebuild(MESSAGES_DIR)
+
+    if not quiet:
+        if animated and RICH_AVAILABLE:
+            with console.status("[cyan]Preparing archive scan...[/]", spinner="aesthetic"):
+                time.sleep(0.5)
+        elif not RICH_AVAILABLE:
+            print("Scanning Messages archive...")
+
+    if rebuilt:
+        scan = _scan_with_progress(animated=animated and not quiet)
+    else:
+        scan = build_archive(MESSAGES_DIR, force=False)
+
+    if not quiet:
+        show_scan_summary(scan, rebuilt, animated=animated)
+    return scan
+
+
+def is_first_run() -> bool:
+    load_env_file()
+    missing_credentials = not os.environ.get("DISCORD_TOKEN") or not os.environ.get("DEEPSEEK_API_KEY")
+    return not ENV_FILE.exists() or missing_credentials
+
+
+def show_finish_panel(title: str, detail: str, animated: bool = True) -> None:
+    pause(0.4, animated)
+    if RICH_AVAILABLE:
+        console.print(Panel.fit(f"[bold green]{title}[/]\n[dim]{detail}[/]", border_style="green"))
+    else:
+        _print(f"{title}")
+        _print(detail)
+    pause(0.6, animated)
+
+
+def ensure_ready(
+    force_scan: bool = False,
+    interactive: bool = True,
+    animated: bool = True,
+) -> tuple[str, str, ArchiveScanResult]:
+    if is_first_run():
+        return run_setup(force_scan=force_scan, interactive=interactive, animated=animated)
+
+    if interactive:
+        show_banner(animated=animated)
+        typewriter("[green]Using saved configuration.[/]", animated=animated)
+
+    discord_token, deepseek_api_key = ensure_credentials(interactive=interactive, animated=animated)
+    ensure_messages_folder(interactive=interactive, animated=animated)
+
+    if force_scan or needs_archive_rebuild(MESSAGES_DIR):
+        if interactive:
+            show_step(
+                1, 1, "Archive update",
+                "Your Messages folder changed. Rebuilding gif_library.json and manifest.",
+                animated=animated,
+            )
+        scan = run_archive_scan(force=force_scan, quiet=not interactive, animated=animated)
+    else:
+        scan = build_archive(MESSAGES_DIR, force=False)
+        if interactive:
+            _print("[dim]Archive outputs are up to date.[/]")
+            pause(0.5, animated)
+
+    if interactive:
+        show_finish_panel("Ready to start.", "Launching the Discord bot now.", animated=animated)
+
+    return discord_token, deepseek_api_key, scan
+
+
+def run_setup(
+    force_scan: bool = False,
+    interactive: bool = True,
+    animated: bool = True,
+) -> tuple[str, str, ArchiveScanResult]:
+    show_banner(animated=animated)
+
+    show_step(
+        1, 3, "Credentials",
+        "Connect your Discord bot token and DeepSeek API key.",
+        animated=animated,
+    )
+    discord_token, deepseek_api_key = ensure_credentials(interactive=interactive, animated=animated)
+
+    show_step(
+        2, 3, "Message archive",
+        "Locate your exported Discord messages in the Messages folder.",
+        animated=animated,
+    )
+    ensure_messages_folder(interactive=interactive, animated=animated)
+
+    show_step(
+        3, 3, "GIF library",
+        "Scan your archive, pick popular GIFs, and prepare style examples.",
+        animated=animated,
+    )
+    scan = run_archive_scan(force=force_scan, animated=animated)
+
+    show_finish_panel(
+        "Setup complete.",
+        "The bot will rebuild outputs automatically whenever Messages changes.",
+        animated=animated,
+    )
+    return discord_token, deepseek_api_key, scan
