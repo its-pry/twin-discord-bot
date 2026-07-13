@@ -40,6 +40,37 @@ from config import (
     PROJECT_NAME,
 )
 from doctor import run_doctor
+from games import (
+    eight_ball,
+    handle_guess_command,
+    pick_option,
+    random_rizz_line,
+)
+from modes import (
+    conv_style_fallback,
+    conv_style_prompt,
+    DEFAULT_CONV_STYLE,
+    extract_conv_style,
+)
+from ui import (
+    embed_8ball,
+    embed_clear,
+    embed_error,
+    embed_games,
+    embed_guess,
+    embed_help,
+    embed_ignore,
+    embed_mirror,
+    embed_mirror_transcript,
+    embed_mode,
+    embed_owner_denied,
+    embed_pick,
+    embed_reload,
+    embed_rizz,
+    embed_say_sent,
+    embed_start_conv,
+    embed_usage,
+)
 from env_loader import (
     get_cooldown_seconds,
     get_dm_only,
@@ -192,14 +223,15 @@ async def mirror_dm_to_owner(
         logger.error(f"Mirror fetch error: {exc}")
         return
 
-    lines = [f"**{author.display_name}** -> Twin: {incoming}"]
-    for part in outgoing_parts:
-        lines.append(f"Twin -> **{author.display_name}**: {part}")
-    if gif_url:
-        lines.append(f"Twin -> **{author.display_name}**: {gif_url}")
-
     try:
-        await owner_dm.send("\n".join(lines))
+        await owner_dm.send(
+            embed=embed_mirror_transcript(
+                author.display_name,
+                incoming,
+                outgoing_parts,
+                gif_url,
+            )
+        )
     except Exception as exc:
         logger.error(f"Mirror send error: {exc}")
 
@@ -425,12 +457,14 @@ async def generate_conversation_opener(
     client: OpenAI,
     style_examples: List[str],
     gif_library: Dict,
+    style: str = DEFAULT_CONV_STYLE,
 ) -> tuple[List[str], Optional[str]]:
     system_prompt = (
         "You are an AI that perfectly copies the user's writing style. "
-        "Write a short casual opening DM to start a conversation with a friend. "
+        "Write a short casual opening DM to start a conversation. "
         f"Use 1 to {MAX_RESPONSE_SENTENCES} sentences total. "
-        "Sound natural, not like a bot introducing itself."
+        "Sound natural, not like a bot introducing itself. "
+        f"Conversation mode: {conv_style_prompt(style)}"
     )
     messages = [{"role": "system", "content": system_prompt}]
 
@@ -455,34 +489,12 @@ async def generate_conversation_opener(
         return sentences, gif_url
     except Exception as exc:
         logger.error(f"Opener API error: {exc}")
-        return ["hey whats up"], None
+        return [conv_style_fallback(style)], None
 
 
 # ---------------------------------------------------------------------------
 # Bot commands
 # ---------------------------------------------------------------------------
-
-def _command_help(is_owner_user: bool) -> str:
-    lines = [
-        f"{COMMAND_PREFIX}help - show this message",
-        f"{COMMAND_PREFIX}clear - reset your conversation context",
-    ]
-    if is_owner_user:
-        lines.extend([
-            "",
-            "Owner commands:",
-            f"{COMMAND_PREFIX}reload - rebuild style archive",
-            f"{COMMAND_PREFIX}mirror on|off - relay DM chats to your inbox",
-            f"{COMMAND_PREFIX}start-conv @user - DM someone first (AI opener)",
-            f"{COMMAND_PREFIX}say @user text - send a specific message",
-            f"{COMMAND_PREFIX}ignore @user - stop auto-replies for someone",
-            f"{COMMAND_PREFIX}unignore @user - allow auto-replies again",
-            f"{COMMAND_PREFIX}mode dm-only|all - toggle server replies",
-        ])
-    else:
-        lines.append(f"{COMMAND_PREFIX}reload - rebuild style archive (owner only)")
-    return "\n".join(lines)
-
 
 def _parse_command(content: str) -> Optional[Tuple[str, List[str]]]:
     if not content.startswith(COMMAND_PREFIX):
@@ -509,17 +521,17 @@ async def _handle_command(
     owner_user = is_owner(message.author.id, owner_id)
 
     if command == "help":
-        await message.channel.send(_command_help(owner_user))
+        await message.channel.send(embed=embed_help(owner_user))
         return True
 
     if command == "clear":
         get_user_context(message.author.id).clear()
-        await message.channel.send("Context cleared.")
+        await message.channel.send(embed=embed_clear())
         return True
 
     if command in {"reload", "mirror", "start-conv", "say", "ignore", "unignore", "mode"}:
         if not owner_user:
-            await message.channel.send("Owner only.")
+            await message.channel.send(embed=embed_owner_denied())
             return True
 
     if command == "reload":
@@ -527,24 +539,28 @@ async def _handle_command(
         archive_state["style_examples"] = scan.style_examples
         archive_state["gif_library"] = scan.gif_library
         await message.channel.send(
-            f"Archive reloaded. {scan.channels} channels, {len(scan.style_examples)} style examples."
+            embed=embed_reload(scan.channels, len(scan.style_examples))
         )
         logger.info("Archive reloaded via command")
         return True
 
     if command == "mirror":
         if not args or args[0].lower() not in {"on", "off"}:
-            await message.channel.send(f"Usage: {COMMAND_PREFIX}mirror on|off")
+            await message.channel.send(
+                embed=embed_usage("Mirror", [f"{COMMAND_PREFIX}mirror on", f"{COMMAND_PREFIX}mirror off"])
+            )
             return True
         enabled = args[0].lower() == "on"
         archive_state["mirror_enabled"] = enabled
-        await message.channel.send(f"Mirror {'enabled' if enabled else 'disabled'}.")
+        await message.channel.send(embed=embed_mirror(enabled))
         logger.info(f"Mirror {'enabled' if enabled else 'disabled'}")
         return True
 
     if command == "mode":
         if not args or args[0].lower() not in {"dm-only", "all"}:
-            await message.channel.send(f"Usage: {COMMAND_PREFIX}mode dm-only|all")
+            await message.channel.send(
+                embed=embed_usage("Mode", [f"{COMMAND_PREFIX}mode dm-only", f"{COMMAND_PREFIX}mode all"])
+            )
             return True
         dm_only = args[0].lower() == "dm-only"
         archive_state["dm_only"] = dm_only
@@ -554,40 +570,44 @@ async def _handle_command(
         settings["dm_only"] = dm_only
         save_settings(settings)
         reload_settings()
-        await message.channel.send(f"Mode set to {'DM only' if dm_only else 'DM + server mentions'}.")
+        await message.channel.send(embed=embed_mode(dm_only))
         logger.info(f"Mode set to dm_only={dm_only}")
         return True
 
     if command in {"ignore", "unignore"}:
         target = await resolve_target_user(client, message, args)
         if not target:
-            await message.channel.send(f"Usage: {COMMAND_PREFIX}{command} @user or user_id")
+            await message.channel.send(
+                embed=embed_usage(command.title(), [f"{COMMAND_PREFIX}{command} @user", f"{COMMAND_PREFIX}{command} <user_id>"])
+            )
             return True
         if command == "ignore":
             ignored_user_ids.add(target.id)
-            await message.channel.send(f"Ignoring {target.display_name}.")
+            await message.channel.send(embed=embed_ignore(target.display_name, ignoring=True))
             logger.info(f"Ignoring user {target.id}")
         else:
             ignored_user_ids.discard(target.id)
-            await message.channel.send(f"No longer ignoring {target.display_name}.")
+            await message.channel.send(embed=embed_ignore(target.display_name, ignoring=False))
             logger.info(f"Unignored user {target.id}")
         return True
 
     if command == "say":
         target = await resolve_target_user(client, message, args)
         if not target:
-            await message.channel.send(f"Usage: {COMMAND_PREFIX}say @user message")
+            await message.channel.send(
+                embed=embed_usage("Say", [f"{COMMAND_PREFIX}say @user your message here"])
+            )
             return True
         text = extract_say_text(message.content.strip(), target)
         if not text:
-            await message.channel.send("Message text is required.")
+            await message.channel.send(embed=embed_error("Missing text", "Add a message after the user mention."))
             return True
         try:
             dm_channel = await target.create_dm()
             payload = text[:1950]
             await simulate_typing(dm_channel, payload, read_delay=True)
             await dm_channel.send(payload)
-            await message.channel.send(f"Sent to {target.display_name}.")
+            await message.channel.send(embed=embed_say_sent(target.display_name, payload))
             log_exchange(target.display_name, f"[owner say] {text}", [text])
             await mirror_dm_to_owner(
                 client,
@@ -598,17 +618,30 @@ async def _handle_command(
                 [text],
             )
         except Exception as exc:
-            await message.channel.send(f"Could not DM {target.display_name}: {exc}")
+            await message.channel.send(
+                embed=embed_error("DM failed", f"Could not message **{target.display_name}**.\n`{exc}`")
+            )
             logger.error(f"say command error: {exc}")
         return True
 
     if command == "start-conv":
-        target = await resolve_target_user(client, message, args)
+        style, style_args = extract_conv_style(args)
+        target = await resolve_target_user(client, message, style_args)
         if not target:
-            await message.channel.send(f"Usage: {COMMAND_PREFIX}start-conv @user or user_id")
+            await message.channel.send(
+                embed=embed_usage(
+                    "Start conversation",
+                    [
+                        f"{COMMAND_PREFIX}start-conv @user",
+                        f"{COMMAND_PREFIX}start-conv @user friendly",
+                        f"{COMMAND_PREFIX}start-conv @user wassup",
+                        f"{COMMAND_PREFIX}start-conv @user rizz",
+                    ],
+                )
+            )
             return True
         if target.id == client.user.id:
-            await message.channel.send("Cannot DM myself.")
+            await message.channel.send(embed=embed_error("Nice try", "The bot cannot DM itself."))
             return True
 
         try:
@@ -618,31 +651,69 @@ async def _handle_command(
                     deepseek_client,
                     archive_state["style_examples"],
                     archive_state["gif_library"],
+                    style=style,
                 )
 
-            await asyncio.sleep(random.uniform(MIN_DELAY, MIN_DELAY + 1.2))
+            opener = "\n".join(sentences)
+            await asyncio.sleep(random.uniform(SAY_READ_DELAY_MIN, SAY_READ_DELAY_MAX))
             await send_sentence_replies(dm_channel, sentences)
             if gif_url:
                 await asyncio.sleep(random.uniform(0.4, 1.0))
                 await dm_channel.send(gif_url)
 
-            opener = "\n".join(sentences)
-            await message.channel.send(f"Started conversation with {target.display_name}.")
-            log_exchange(target.display_name, "[start-conv]", sentences, gif_url)
+            await message.channel.send(embed=embed_start_conv(target.display_name, style, opener))
+            log_exchange(target.display_name, f"[start-conv:{style}]", sentences, gif_url)
             await mirror_dm_to_owner(
                 client,
                 owner_id,
                 archive_state["mirror_enabled"],
                 target,
-                "[start-conv]",
+                f"[start-conv:{style}]",
                 sentences,
                 gif_url,
             )
-            get_user_context(target.id).add_message("assistant", opener if not gif_url else f"{opener}\n[gif] {gif_url}")
+            get_user_context(target.id).add_message(
+                "assistant",
+                opener if not gif_url else f"{opener}\n[gif] {gif_url}",
+            )
             mark_replied(target.id)
         except Exception as exc:
-            await message.channel.send(f"Could not start conversation with {target.display_name}: {exc}")
+            await message.channel.send(
+                embed=embed_error("Start failed", f"Could not reach **{target.display_name}**.\n`{exc}`")
+            )
             logger.error(f"start-conv error: {exc}")
+        return True
+
+    if command in {"games", "game"}:
+        await message.channel.send(embed=embed_games())
+        return True
+
+    if command == "8ball":
+        question = content[len(f"{COMMAND_PREFIX}8ball"):].strip()
+        error, answer = eight_ball(question)
+        if error:
+            await message.channel.send(embed=embed_error("8-Ball", error))
+        else:
+            await message.channel.send(embed=embed_8ball(question, answer or ""))
+        return True
+
+    if command == "pick":
+        raw = content[len(f"{COMMAND_PREFIX}pick"):].strip()
+        error, choice, options = pick_option(raw)
+        if error:
+            await message.channel.send(embed=embed_error("Picker", error))
+        else:
+            await message.channel.send(embed=embed_pick(options, choice or ""))
+        return True
+
+    if command == "rizz":
+        await message.channel.send(embed=embed_rizz(random_rizz_line()))
+        return True
+
+    if command == "guess":
+        result = handle_guess_command(message.author.id, args)
+        if result:
+            await message.channel.send(embed=embed_guess(result))
         return True
 
     return False

@@ -6,6 +6,8 @@ from unittest.mock import patch
 
 from archive import validate_archive
 from bot import content_calls_bot_name, pick_gif, split_response_sentences, typing_delay_for_text
+from games import eight_ball, handle_guess_command, pick_option
+from modes import extract_conv_style, is_conv_style
 from settings import DEFAULT_SETTINGS, load_settings, save_settings
 
 
@@ -87,6 +89,37 @@ class NameTriggerTests(unittest.TestCase):
     def test_ignores_partial_match(self):
         user = self._FakeUser("Twin")
         self.assertFalse(content_calls_bot_name("twinkle stars", user))
+
+
+class ConvStyleTests(unittest.TestCase):
+    def test_extract_style_from_args(self):
+        style, rest = extract_conv_style(["rizz", "123"])
+        self.assertEqual(style, "rizz")
+        self.assertEqual(rest, ["123"])
+
+    def test_known_styles(self):
+        self.assertTrue(is_conv_style("friendly"))
+        self.assertTrue(is_conv_style("wassup"))
+        self.assertFalse(is_conv_style("chaos"))
+
+
+class MiniGameTests(unittest.TestCase):
+    def test_pick_requires_two_options(self):
+        error, choice, options = pick_option("only one")
+        self.assertIsNotNone(error)
+        self.assertIsNone(choice)
+
+    def test_eight_ball_needs_question(self):
+        error, answer = eight_ball("")
+        self.assertIsNotNone(error)
+        self.assertIsNone(answer)
+
+    def test_guess_game_flow(self):
+        user_id = 999001
+        start = handle_guess_command(user_id, ["start"])
+        self.assertIn("1", start)
+        result = handle_guess_command(user_id, ["quit"])
+        self.assertIn("Game over", result)
 
 
 class SettingsTests(unittest.TestCase):

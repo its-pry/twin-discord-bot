@@ -102,7 +102,12 @@ Each message in `messages.json`:
 | `!clear` | everyone | Reset your conversation context |
 | `!reload` | owner | Rebuild archive without restart |
 | `!mirror on` / `!mirror off` | owner | Relay DM conversations to your inbox |
-| `!start-conv @user` | owner | Open a DM with someone and send an AI opener |
+| `!start-conv @user [style]` | owner | Open a DM with someone (`friendly`, `wassup`, `rizz`) |
+| `!games` | everyone | List mini-games |
+| `!8ball <question>` | everyone | Magic 8-ball |
+| `!pick a \| b \| c` | everyone | Random choice |
+| `!guess start` | everyone | Number guessing game (1–100) |
+| `!rizz` | everyone | Random rizz line |
 | `!say @user text` | owner | Send a specific DM as the bot |
 | `!ignore @user` | owner | Stop auto-replies for someone |
 | `!unignore @user` | owner | Resume auto-replies for someone |
