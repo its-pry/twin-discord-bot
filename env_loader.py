@@ -26,11 +26,29 @@ def get_owner_id() -> int:
 
 
 def get_cooldown_seconds() -> float:
-    try:
-        return float(os.environ.get("COOLDOWN_SECONDS", "3"))
-    except ValueError:
-        return 3.0
+    env_value = os.environ.get("COOLDOWN_SECONDS", "").strip()
+    if env_value:
+        try:
+            return float(env_value)
+        except ValueError:
+            pass
+    from settings import get_settings
+
+    return float(get_settings().get("cooldown_seconds", 3.0))
 
 
 def get_dm_only() -> bool:
-    return os.environ.get("DM_ONLY", "0").strip().lower() in {"1", "true", "yes"}
+    env_value = os.environ.get("DM_ONLY", "").strip().lower()
+    if env_value in {"1", "true", "yes"}:
+        return True
+    if env_value in {"0", "false", "no"}:
+        return False
+    from settings import get_settings
+
+    return bool(get_settings().get("dm_only", False))
+
+
+def get_ignore_probability() -> float:
+    from settings import get_settings
+
+    return float(get_settings().get("ignore_probability", 0.035))

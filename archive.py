@@ -10,11 +10,9 @@ from config import (
     ARCHIVE_MANIFEST_FILE,
     GIF_DOMAINS,
     GIF_LIBRARY_FILE,
-    GIF_LIBRARY_SIZE,
-    GIF_MIN_USES,
-    MAX_STYLE_EXAMPLES,
     MESSAGES_DIR,
 )
+from settings import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -193,15 +191,20 @@ def scan_archive(
             else:
                 examples_with_ts.append((item.get("Timestamp", ""), content))
 
+    settings = get_settings()
+    max_style_examples = int(settings.get("max_style_examples", 500))
+    gif_min_uses = int(settings.get("gif_min_uses", 2))
+    gif_library_size = int(settings.get("gif_library_size", 80))
+
     examples_with_ts.sort(key=lambda row: row[0], reverse=True)
-    style_examples = [content for _, content in examples_with_ts[:MAX_STYLE_EXAMPLES]]
+    style_examples = [content for _, content in examples_with_ts[:max_style_examples]]
 
     gifs = []
     for url, count in gif_counts.most_common():
-        if count < GIF_MIN_USES:
+        if count < gif_min_uses:
             break
         gifs.append({"url": url, "count": count, "tags": extract_gif_tags(url)})
-        if len(gifs) >= GIF_LIBRARY_SIZE:
+        if len(gifs) >= gif_library_size:
             break
 
     gif_library = {
@@ -289,8 +292,11 @@ def load_style_examples_from_archive(messages_dir: Path = MESSAGES_DIR) -> List[
                 continue
             examples_with_ts.append((item.get("Timestamp", ""), content))
 
+    settings = get_settings()
+    max_style_examples = int(settings.get("max_style_examples", 500))
+
     examples_with_ts.sort(key=lambda row: row[0], reverse=True)
-    examples = [content for _, content in examples_with_ts[:MAX_STYLE_EXAMPLES]]
+    examples = [content for _, content in examples_with_ts[:max_style_examples]]
 
     logger.info(
         f"Loaded {len(examples)} style examples from {channels_loaded} channels "

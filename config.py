@@ -1,5 +1,7 @@
 from pathlib import Path
 
+VERSION = "1.0.0"
+
 BASE_DIR = Path(__file__).resolve().parent
 
 MESSAGES_DIR = BASE_DIR / "Messages"
@@ -7,6 +9,8 @@ CONTEXT_FILE = BASE_DIR / "user_contexts.json"
 GIF_LIBRARY_FILE = BASE_DIR / "gif_library.json"
 ARCHIVE_MANIFEST_FILE = BASE_DIR / "archive_manifest.json"
 ENV_FILE = BASE_DIR / ".env"
+SETTINGS_FILE = BASE_DIR / "user_settings.json"
+LOG_DIR = BASE_DIR / "logs"
 
 MAX_STYLE_EXAMPLES = 500
 GIF_LIBRARY_SIZE = 80

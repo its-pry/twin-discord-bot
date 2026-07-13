@@ -60,6 +60,14 @@ def _check_env() -> List[CheckResult]:
     else:
         results.append(CheckResult("OWNER_ID", "warn", "Not set; owner-only commands disabled"))
 
+    results.append(
+        CheckResult(
+            "Discord intents",
+            "warn",
+            "Enable Message Content Intent in the Discord Developer Portal",
+        )
+    )
+
     return results
 
 

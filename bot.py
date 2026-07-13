@@ -3,6 +3,7 @@ import asyncio
 import logging
 import random
 import re
+import signal
 import time
 from collections import deque
 from typing import Dict, List, Optional, Tuple
@@ -23,7 +24,6 @@ from config import (
     GIF_KEYWORD_BOOST,
     GIF_MAX_PROBABILITY,
     GIF_ONLY_MAX_USER_WORDS,
-    IGNORE_PROBABILITY,
     MAX_CONTEXT_LENGTH,
     MAX_RESPONSE_SENTENCES,
     MAX_TOKENS,
@@ -33,16 +33,15 @@ from config import (
     SENTENCE_MESSAGE_DELAY_MIN,
     TEMPERATURE,
     CONTEXT_TIMEOUT,
+    VERSION,
 )
 from doctor import run_doctor
-from env_loader import get_cooldown_seconds, get_dm_only, get_owner_id, load_env
+from env_loader import get_cooldown_seconds, get_dm_only, get_ignore_probability, get_owner_id, load_env
+from logging_setup import setup_logging
+from settings import ensure_settings_file, reload_settings
 from setup_cli import ensure_ready, ensure_messages_folder, run_archive_scan, run_setup, show_banner
+from status_cli import run_status
 
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 logger = logging.getLogger(__name__)
 
 
@@ -401,7 +400,7 @@ def build_discord_client(
             logger.info(f"Cooldown active for {message.author}")
             return
 
-        if random.random() < IGNORE_PROBABILITY:
+        if random.random() < get_ignore_probability():
             return
 
         logger.info(f"Message from {message.author}: {content[:70]}...")
@@ -452,6 +451,9 @@ def build_discord_client(
 # ---------------------------------------------------------------------------
 
 async def run_bot(discord_token: str, deepseek_api_key: str, archive_scan):
+    ensure_settings_file()
+    reload_settings()
+
     style_examples = archive_scan.style_examples or load_style_examples_from_archive(MESSAGES_DIR)
     gif_library = archive_scan.gif_library or load_gif_library(MESSAGES_DIR)
     owner_id = get_owner_id()
@@ -464,10 +466,38 @@ async def run_bot(discord_token: str, deepseek_api_key: str, archive_scan):
     )
 
     load_contexts()
+    loop = asyncio.get_running_loop()
+    shutting_down = False
+
+    async def shutdown() -> None:
+        nonlocal shutting_down
+        if shutting_down:
+            return
+        shutting_down = True
+        logger.info("Shutting down gracefully...")
+        save_contexts()
+        if not client.is_closed():
+            await client.close()
+
+    def signal_handler() -> None:
+        asyncio.create_task(shutdown())
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, signal_handler)
+        except NotImplementedError:
+            pass
+
     try:
+        logger.info(f"Starting Discord Style Bot v{VERSION}")
         await client.start(discord_token)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        logger.info("Shutdown requested")
     finally:
         save_contexts()
+        if not client.is_closed():
+            await client.close()
+        logger.info("Bot stopped")
 
 
 def parse_args():
@@ -476,8 +506,8 @@ def parse_args():
         "command",
         nargs="?",
         default="run",
-        choices=("run", "setup", "scan", "doctor"),
-        help="run: start bot, setup: wizard, scan: rebuild archive, doctor: health check",
+        choices=("run", "setup", "scan", "doctor", "status"),
+        help="run: start bot, setup: wizard, scan: rebuild archive, doctor: health check, status: show config",
     )
     parser.add_argument("--force", action="store_true", help="Force archive rescan")
     parser.add_argument("--fast", action="store_true", help="Skip console animations and step pauses")
@@ -485,9 +515,16 @@ def parse_args():
 
 
 def main():
+    setup_logging()
     load_env()
+    ensure_settings_file()
     args = parse_args()
     animated = not args.fast
+
+    if args.command == "status":
+        show_banner(animated=animated)
+        run_status(animated=animated)
+        return
 
     if args.command == "doctor":
         show_banner(animated=animated)

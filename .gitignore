@@ -9,6 +9,7 @@ api_token.txt
 # Personal data (never commit)
 Messages/
 user_contexts.json
+user_settings.json
 
 # Generated from Messages/ (rebuilt by setup/scan)
 gif_library.json

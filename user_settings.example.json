@@ -1,0 +1,8 @@
+{
+  "gif_library_size": 80,
+  "gif_min_uses": 2,
+  "max_style_examples": 500,
+  "cooldown_seconds": 3.0,
+  "dm_only": false,
+  "ignore_probability": 0.035
+}
