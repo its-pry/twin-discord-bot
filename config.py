@@ -33,3 +33,7 @@ GIF_DOMAINS = ("tenor.com", "klipy.com", "giphy.com", "cdn.7tv.app")
 UI_STEP_PAUSE = 1.0
 UI_TYPE_SPEED = 0.02
 UI_STATUS_PAUSE = 0.7
+
+COMMAND_PREFIX = "!"
+API_MAX_RETRIES = 3
+API_RETRY_BASE_DELAY = 1.0

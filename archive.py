@@ -30,6 +30,14 @@ class ArchiveScanResult:
     gif_library: Dict
 
 
+@dataclass
+class ArchiveValidation:
+    ok: bool
+    summary: str
+    warnings: List[str]
+    errors: List[str]
+
+
 def is_gif_url(content: str) -> bool:
     content = content.strip()
     if not content.startswith("http") or " " in content:
@@ -89,6 +97,72 @@ def needs_archive_rebuild(messages_dir: Path = MESSAGES_DIR) -> bool:
 
 def count_channel_exports(messages_dir: Path = MESSAGES_DIR) -> int:
     return len(list(messages_dir.glob("c*/messages.json"))) if messages_dir.is_dir() else 0
+
+
+def validate_archive(messages_dir: Path = MESSAGES_DIR) -> ArchiveValidation:
+    warnings: List[str] = []
+    errors: List[str] = []
+
+    if not messages_dir.is_dir():
+        return ArchiveValidation(False, "Messages folder not found", warnings, ["Messages folder not found"])
+
+    channel_files = sorted(messages_dir.glob("c*/messages.json"))
+    if not channel_files:
+        return ArchiveValidation(
+            False,
+            "No channel exports found",
+            warnings,
+            ["Expected Messages/c<channel_id>/messages.json"],
+        )
+
+    total_messages = 0
+    text_messages = 0
+    invalid_files = 0
+
+    for path in channel_files:
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except Exception as exc:
+            invalid_files += 1
+            errors.append(f"{path.name}: invalid JSON ({exc})")
+            continue
+
+        if not isinstance(data, list):
+            invalid_files += 1
+            errors.append(f"{path.name}: expected a JSON array")
+            continue
+
+        if not data:
+            warnings.append(f"{path.parent.name}: empty messages.json")
+            continue
+
+        sample = data[0]
+        if not isinstance(sample, dict) or "Contents" not in sample:
+            invalid_files += 1
+            errors.append(f"{path.name}: missing Contents field in messages")
+            continue
+
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            total_messages += 1
+            content = item.get("Contents", "").strip()
+            if content and not is_gif_url(content):
+                text_messages += 1
+
+    if invalid_files:
+        errors.append(f"{invalid_files} invalid channel file(s)")
+
+    if total_messages == 0:
+        errors.append("Archive contains no messages")
+
+    if text_messages == 0 and not errors:
+        warnings.append("No text messages found; style imitation will be weak")
+
+    ok = not errors
+    summary = f"{len(channel_files)} channels, {text_messages} text messages"
+    return ArchiveValidation(ok, summary, warnings, errors)
 
 
 def scan_archive(

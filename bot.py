@@ -5,14 +5,17 @@ import random
 import re
 import time
 from collections import deque
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import discord
 from openai import OpenAI
 
 from archive import build_archive, load_gif_library, load_style_examples_from_archive
 from config import (
+    API_MAX_RETRIES,
+    API_RETRY_BASE_DELAY,
     BASE_DELAY_PER_CHAR,
+    COMMAND_PREFIX,
     CONTEXT_FILE,
     DEEPSEEK_MODEL,
     GIF_AFTER_TEXT_PROBABILITY,
@@ -28,6 +31,8 @@ from config import (
     TEMPERATURE,
     CONTEXT_TIMEOUT,
 )
+from doctor import run_doctor
+from env_loader import get_cooldown_seconds, get_dm_only, get_owner_id, load_env
 from setup_cli import ensure_ready, ensure_messages_folder, run_archive_scan, run_setup, show_banner
 
 # ---------------------------------------------------------------------------
@@ -63,6 +68,7 @@ class UserContext:
 
 user_contexts: Dict[int, UserContext] = {}
 last_save_time = time.monotonic()
+last_reply_at: Dict[int, float] = {}
 
 
 def save_contexts():
@@ -101,6 +107,17 @@ def get_user_context(user_id: int) -> UserContext:
     if user_id not in user_contexts:
         user_contexts[user_id] = UserContext()
     return user_contexts[user_id]
+
+
+def is_on_cooldown(user_id: int) -> bool:
+    last = last_reply_at.get(user_id)
+    if last is None:
+        return False
+    return time.monotonic() - last < get_cooldown_seconds()
+
+
+def mark_replied(user_id: int) -> None:
+    last_reply_at[user_id] = time.monotonic()
 
 
 # ---------------------------------------------------------------------------
@@ -152,6 +169,29 @@ def create_deepseek_client(api_key: str) -> OpenAI:
     return OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
 
 
+async def _call_deepseek(client: OpenAI, messages: List[Dict]) -> str:
+    last_error: Optional[Exception] = None
+
+    for attempt in range(API_MAX_RETRIES):
+        try:
+            response = await asyncio.to_thread(
+                client.chat.completions.create,
+                model=DEEPSEEK_MODEL,
+                messages=messages,
+                max_tokens=MAX_TOKENS,
+                temperature=TEMPERATURE,
+            )
+            return response.choices[0].message.content.strip()
+        except Exception as exc:
+            last_error = exc
+            delay = API_RETRY_BASE_DELAY * (2 ** attempt)
+            logger.warning(f"API attempt {attempt + 1} failed: {exc}")
+            if attempt < API_MAX_RETRIES - 1:
+                await asyncio.sleep(delay)
+
+    raise last_error or RuntimeError("API request failed")
+
+
 async def generate_response(
     client: OpenAI,
     user_message: str,
@@ -198,20 +238,72 @@ async def generate_response(
     messages.extend(ctx.get_context())
 
     try:
-        response = await asyncio.to_thread(
-            client.chat.completions.create,
-            model=DEEPSEEK_MODEL,
-            messages=messages,
-            max_tokens=MAX_TOKENS,
-            temperature=TEMPERATURE,
-        )
-        answer = response.choices[0].message.content.strip()
+        answer = await _call_deepseek(client, messages)
         gif_url = pick_gif(user_message, answer, gif_library)
         ctx.add_message("assistant", answer if not gif_url else f"{answer}\n[gif] {gif_url}")
         return answer, gif_url
     except Exception as exc:
         logger.error(f"API error: {exc}")
         return "Got it.", None
+
+
+# ---------------------------------------------------------------------------
+# Bot commands
+# ---------------------------------------------------------------------------
+
+def _command_help() -> str:
+    return (
+        f"{COMMAND_PREFIX}help - show this message\n"
+        f"{COMMAND_PREFIX}clear - reset your conversation context\n"
+        f"{COMMAND_PREFIX}reload - rebuild style archive (owner only)"
+    )
+
+
+def _parse_command(content: str) -> Optional[Tuple[str, List[str]]]:
+    if not content.startswith(COMMAND_PREFIX):
+        return None
+    parts = content[len(COMMAND_PREFIX):].strip().split()
+    if not parts:
+        return None
+    return parts[0].lower(), parts[1:]
+
+
+async def _handle_command(
+    message: discord.Message,
+    content: str,
+    owner_id: int,
+    archive_state: Dict,
+) -> bool:
+    parsed = _parse_command(content)
+    if not parsed:
+        return False
+
+    command, _args = parsed
+
+    if command == "help":
+        await message.channel.send(_command_help())
+        return True
+
+    if command == "clear":
+        get_user_context(message.author.id).clear()
+        await message.channel.send("Context cleared.")
+        return True
+
+    if command == "reload":
+        if owner_id and message.author.id != owner_id:
+            await message.channel.send("Owner only.")
+            return True
+
+        scan = build_archive(MESSAGES_DIR, force=True)
+        archive_state["style_examples"] = scan.style_examples
+        archive_state["gif_library"] = scan.gif_library
+        await message.channel.send(
+            f"Archive reloaded. {scan.channels} channels, {len(scan.style_examples)} style examples."
+        )
+        logger.info("Archive reloaded via command")
+        return True
+
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -222,30 +314,49 @@ def build_discord_client(
     deepseek_client: OpenAI,
     style_examples: List[str],
     gif_library: Dict,
+    owner_id: int,
 ) -> discord.Client:
     intents = discord.Intents.default()
     intents.message_content = True
     client = discord.Client(intents=intents)
+    archive_state = {"style_examples": style_examples, "gif_library": gif_library}
+    dm_only = get_dm_only()
 
     @client.event
     async def on_ready():
         logger.info(f"Bot started as {client.user}")
+        if owner_id:
+            logger.info(f"Owner ID: {owner_id}")
+        if dm_only:
+            logger.info("DM-only mode enabled")
 
     @client.event
     async def on_message(message: discord.Message):
-        nonlocal style_examples, gif_library
         global last_save_time
 
         if message.author == client.user:
             return
 
-        if not (isinstance(message.channel, discord.DMChannel) or client.user.mentioned_in(message)):
+        is_dm = isinstance(message.channel, discord.DMChannel)
+        mentioned = client.user.mentioned_in(message)
+
+        if dm_only and not is_dm:
+            return
+
+        if not (is_dm or mentioned):
             return
 
         content = message.content.strip()
         if client.user.mention in content:
             content = content.replace(client.user.mention, "").strip()
         if not content:
+            return
+
+        if await _handle_command(message, content, owner_id, archive_state):
+            return
+
+        if is_on_cooldown(message.author.id):
+            logger.info(f"Cooldown active for {message.author}")
             return
 
         if random.random() < IGNORE_PROBABILITY:
@@ -258,8 +369,8 @@ def build_discord_client(
                 deepseek_client,
                 content,
                 message.author.id,
-                style_examples,
-                gif_library,
+                archive_state["style_examples"],
+                archive_state["gif_library"],
             )
 
         user_words = len(content.split())
@@ -284,6 +395,8 @@ def build_discord_client(
                     await asyncio.sleep(random.uniform(0.4, 1.2))
                     await message.channel.send(gif_url)
                     logger.info(f"Sent follow-up GIF: {gif_url[:70]}...")
+
+            mark_replied(message.author.id)
         except Exception as exc:
             logger.error(f"Send error: {exc}")
 
@@ -297,12 +410,17 @@ def build_discord_client(
 # Entry point
 # ---------------------------------------------------------------------------
 
-async def run_bot(discord_token: str, deepseek_api_key: str):
-    scan = build_archive(MESSAGES_DIR)
-    style_examples = scan.style_examples or load_style_examples_from_archive(MESSAGES_DIR)
-    gif_library = scan.gif_library or load_gif_library(MESSAGES_DIR)
+async def run_bot(discord_token: str, deepseek_api_key: str, archive_scan):
+    style_examples = archive_scan.style_examples or load_style_examples_from_archive(MESSAGES_DIR)
+    gif_library = archive_scan.gif_library or load_gif_library(MESSAGES_DIR)
+    owner_id = get_owner_id()
 
-    client = build_discord_client(create_deepseek_client(deepseek_api_key), style_examples, gif_library)
+    client = build_discord_client(
+        create_deepseek_client(deepseek_api_key),
+        style_examples,
+        gif_library,
+        owner_id,
+    )
 
     load_contexts()
     try:
@@ -317,8 +435,8 @@ def parse_args():
         "command",
         nargs="?",
         default="run",
-        choices=("run", "setup", "scan"),
-        help="run: start bot, setup: full wizard, scan: rebuild gif_library.json",
+        choices=("run", "setup", "scan", "doctor"),
+        help="run: start bot, setup: wizard, scan: rebuild archive, doctor: health check",
     )
     parser.add_argument("--force", action="store_true", help="Force archive rescan")
     parser.add_argument("--fast", action="store_true", help="Skip console animations and step pauses")
@@ -326,9 +444,14 @@ def parse_args():
 
 
 def main():
+    load_env()
     args = parse_args()
-
     animated = not args.fast
+
+    if args.command == "doctor":
+        show_banner(animated=animated)
+        ok = run_doctor(animated=animated)
+        raise SystemExit(0 if ok else 1)
 
     if args.command == "setup":
         run_setup(force_scan=args.force, interactive=True, animated=animated)
@@ -340,12 +463,14 @@ def main():
         run_archive_scan(force=True, animated=animated)
         return
 
-    discord_token, deepseek_api_key, _scan = ensure_ready(
-        force_scan=args.force,
-        interactive=not args.force,
-        animated=animated,
-    )
-    asyncio.run(run_bot(discord_token, deepseek_api_key))
+    archive_scan = None
+    if args.command == "run":
+        discord_token, deepseek_api_key, archive_scan = ensure_ready(
+            force_scan=args.force,
+            interactive=not args.force,
+            animated=animated,
+        )
+        asyncio.run(run_bot(discord_token, deepseek_api_key, archive_scan))
 
 
 if __name__ == "__main__":
